@@ -101,7 +101,7 @@ class SequentialGrowingModel(GrowingModel):
             **kwargs
         )
 
-    def update_information(self) -> dict[str, Any]:
+    def update_information(self) -> dict[str | int, Any]:
         """Update information for all growing layers including first order improvement
 
         Must be called inside the growth lifecycle window: after
@@ -129,7 +129,7 @@ class SequentialGrowingModel(GrowingModel):
 
         Returns
         -------
-        dict[str, Any]
+        dict[str | int, Any]
             Information dictionary keyed by the layer's index in
             ``_growing_layers``. Each entry also carries the layer's ``name``,
             so consumers can key by layer without walking ``_growing_layers``.
