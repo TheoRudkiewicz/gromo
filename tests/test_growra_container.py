@@ -23,6 +23,7 @@ from gromo.growra.container import (
     merge_all_growra,
 )
 from gromo.growra.module import GrowRAConv2d, GrowRALinear
+from gromo.utils.kfac import KFACVariant
 from gromo.utils.utils import global_device
 from tests.torch_unittest import TorchTestCase
 
@@ -1184,3 +1185,286 @@ class TestInitialRank(TorchTestCase):
         rank0 = get_growra_model(_make_simple_model(), scaling=lambda r: 1.0 / r)
         for m in rank0.growra_modules():
             self.assertAlmostEqual(m.scaling, 0.0)
+
+
+# ===================== Attention mask as default position mask =====================
+
+
+class _MaskedPoolingModel(nn.Module):
+    """Sequence classifier ignoring the padding.
+
+    ``fc1`` and ``fc2`` act position by position on ``x`` of shape (N, R, d); the
+    result is averaged over the valid positions of each sequence, then ``head``
+    maps the pooled (N, h) tensor to the logits. The output, hence the loss, does
+    not depend on the padded positions.
+    """
+
+    def __init__(self, d: int = 4, h: int = 5, n_classes: int = 3) -> None:
+        super().__init__()
+        self.fc1 = _linear(d, h)
+        self.fc2 = _linear(h, h)
+        self.head = _linear(h, n_classes)
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(torch.relu(self.fc1(x)))
+
+    def forward(
+        self, x: torch.Tensor, attention_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        z = self.features(x)
+        if attention_mask is None:
+            pooled = z.mean(dim=1)
+        else:
+            w = attention_mask.to(z.dtype).unsqueeze(-1)
+            pooled = (z * w).sum(dim=1) / w.sum(dim=1)
+        return self.head(pooled)
+
+
+class _SharedTableModel(_MaskedPoolingModel):
+    """Variant whose ``fc1`` is also called, last, on a table of shape (1, K, d)
+    shared by the batch, as ``query_proj`` on the relative positions of
+    DeBERTa-v3."""
+
+    def __init__(self, d: int = 4, h: int = 5, n_classes: int = 3, k: int = 6):
+        super().__init__(d, h, n_classes)
+        self.register_buffer("table", _randn(1, k, d))
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        z = self.fc1(x)
+        z = z + self.fc1(self.table).mean(dim=1, keepdim=True)
+        return self.fc2(torch.relu(z))
+
+
+_LENGTHS = (2, 4, 3)
+_MAX_LENGTH = 4
+_D = 4
+
+
+def _padded_batch(
+    lengths: tuple[int, ...] = _LENGTHS, n_classes: int = 3
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Padded batch ``(x, mask, y)``, with random activations at padded positions."""
+    x = _randn(len(lengths), _MAX_LENGTH, _D)
+    mask = torch.zeros(len(lengths), _MAX_LENGTH, device=global_device())
+    for n, r in enumerate(lengths):
+        mask[n, :r] = 1
+    y = torch.randint(n_classes, (len(lengths),), device=global_device())
+    return x, mask.bool(), y
+
+
+def _statistics(model: GrowRAModel) -> dict[str, torch.Tensor]:
+    """Every growth statistic of every adapter, by name."""
+    stats: dict[str, torch.Tensor] = {}
+    for i, m in enumerate(model.growra_modules()):
+        layer = m.second_layer
+        names = ["tensor_s_growth", "covariance_loss_gradient", "tensor_m_prev"]
+        if m.hidden_neurons > 0:
+            names += ["cross_covariance", "tensor_s", "tensor_m"]
+        for name in names:
+            stats[f"{i}.{name}"] = getattr(layer, name)().clone()
+    return stats
+
+
+def _accumulate(
+    model: GrowRAModel,
+    batches: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]],
+    explicit_mask: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Accumulate the statistics over ``batches`` and return them.
+
+    The forward always receives the batch mask; ``explicit_mask`` also passes it
+    to ``update_computation``. The loss is summed so that the gradient of a
+    sequence does not depend on the batch it belongs to.
+    """
+    model.init_computation()
+    for x, mask, y in batches:
+        model.zero_grad()
+        loss = nn.functional.cross_entropy(
+            model(x, attention_mask=mask), y, reduction="sum"
+        )
+        loss.backward()
+        model.update_computation(position_mask=mask if explicit_mask else None)
+    stats = _statistics(model)
+    model.reset_computation()
+    return stats
+
+
+class TestGrowRAAttentionMask(TorchTestCase):
+    def _model(self, initial_rank: int = 0, **kwargs) -> GrowRAModel:
+        return get_growra_model(
+            _MaskedPoolingModel(), initial_rank=initial_rank, **kwargs
+        )
+
+    def assertStatisticsClose(
+        self, actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]
+    ) -> None:
+        self.assertEqual(actual.keys(), expected.keys())
+        for name in expected:
+            with self.subTest(statistic=name):
+                self.assertAllClose(actual[name], expected[name], atol=1e-5)
+
+    # ----- recording -----
+
+    def test_records_boolean_mask(self):
+        """The forward records the attention mask, cast to bool."""
+        model = self._model()
+        self.assertIsNone(model.position_mask)
+        x, mask, _ = _padded_batch()
+        int_mask = mask.long()
+        model(x, attention_mask=int_mask)
+        assert model.position_mask is not None
+        self.assertEqual(model.position_mask.dtype, torch.bool)
+        self.assertTrue(torch.equal(model.position_mask, mask))
+        self.assertNotIn("position_mask", model.state_dict())
+
+    def test_forward_without_mask_records_none(self):
+        """A forward without mask overwrites the mask of the previous forward."""
+        model = self._model()
+        x, mask, _ = _padded_batch()
+        model(x, attention_mask=mask)
+        model(x)
+        self.assertIsNone(model.position_mask)
+
+    def test_option_off_records_none(self):
+        model = self._model(use_attention_mask=False)
+        self.assertFalse(model.use_attention_mask)
+        x, mask, _ = _padded_batch()
+        model(x, attention_mask=mask)
+        self.assertIsNone(model.position_mask)
+
+    # ----- default mask = explicit mask -----
+
+    def test_recorded_mask_equals_explicit_mask(self):
+        """Statistics with the recorded mask equal those with the explicit mask
+        and the option off; with the option off and no explicit mask, they are
+        the unmasked statistics of the parent container."""
+        batches = [_padded_batch() for _ in range(2)]
+        for rank in (0, 2):
+            with self.subTest(rank=rank):
+                model = self._model(initial_rank=rank)
+                recorded = _accumulate(model, batches)
+
+                model.use_attention_mask = False
+                explicit = _accumulate(model, batches, explicit_mask=True)
+                self.assertStatisticsClose(recorded, explicit)
+
+                off = _accumulate(model, batches)
+                model.init_computation()
+                for x, mask, y in batches:
+                    model.zero_grad()
+                    nn.functional.cross_entropy(
+                        model(x, attention_mask=mask), y, reduction="sum"
+                    ).backward()
+                    super(GrowRAModel, model).update_computation()
+                unmasked = _statistics(model)
+                self.assertStatisticsClose(off, unmasked)
+                # The padding does change the statistics of fc1.
+                self.assertFalse(
+                    torch.allclose(
+                        off["0.tensor_s_growth"], recorded["0.tensor_s_growth"]
+                    )
+                )
+
+    def test_explicit_mask_takes_precedence(self):
+        """An explicit position mask overrides the recorded one."""
+        x, mask, y = _padded_batch()
+        other = torch.ones_like(mask)
+        other[0, 1:] = False
+        model = self._model()
+        model.init_computation()
+        nn.functional.cross_entropy(model(x, attention_mask=mask), y).backward()
+        model.update_computation(position_mask=other)
+        overridden = _statistics(model)
+
+        model.use_attention_mask = False
+        model.init_computation()
+        model.zero_grad()
+        nn.functional.cross_entropy(model(x, attention_mask=mask), y).backward()
+        model.update_computation(position_mask=other)
+        self.assertStatisticsClose(overridden, _statistics(model))
+        self.assertFalse(
+            torch.allclose(
+                overridden["0.tensor_s_growth"],
+                _accumulate(model, [(x, mask, y)], explicit_mask=True)[
+                    "0.tensor_s_growth"
+                ],
+            )
+        )
+
+    # ----- end to end -----
+
+    def test_padding_invariance_kfac_reduce(self):
+        """With K-FAC-reduce, the factors of a padded batch and its attention mask
+        equal those of the unpadded sequences fed one at a time."""
+        x, mask, y = _padded_batch()
+        model = self._model(initial_rank=2)
+        model.set_kfac_variant(KFACVariant("reduce", "count_weighted"))
+        one_at_a_time = _accumulate(
+            model,
+            [(x[n : n + 1, :r], None, y[n : n + 1]) for n, r in enumerate(_LENGTHS)],
+        )
+
+        model.init_computation()
+        model.zero_grad()
+        nn.functional.cross_entropy(
+            model(x, attention_mask=mask), y, reduction="sum"
+        ).backward()
+        model.update_computation()
+        self.assertStatisticsClose(_statistics(model), one_at_a_time)
+
+        model.compute_optimal_updates(
+            covariance_shrinkage="ledoit_wolf",
+            use_fisher=True,
+            fisher_shrinkage="ledoit_wolf",
+        )
+        for m in model.growra_modules():
+            self.assertIsNotNone(m.eigenvalues_extension)
+
+    def test_true_fisher_uses_recorded_mask(self):
+        """The true-Fisher update with the recorded mask gives the gradient factor
+        of the explicit mask."""
+        x, mask, _ = _padded_batch()
+        model = get_growra_model(_MaskedPoolingModel(n_classes=2))
+
+        def gradient_factors(explicit: bool) -> dict[str, torch.Tensor]:
+            model.init_computation()
+            model.zero_grad()
+            logits = model(x, attention_mask=mask)
+            loss = nn.functional.cross_entropy(logits, logits.argmax(-1))
+            model.update_computation_true_fisher(
+                loss, logits, position_mask=mask if explicit else None
+            )
+            return {
+                name: stat
+                for name, stat in _statistics(model).items()
+                if name.endswith("covariance_loss_gradient")
+            }
+
+        recorded = gradient_factors(explicit=False)
+        model.use_attention_mask = False
+        self.assertStatisticsClose(recorded, gradient_factors(explicit=True))
+
+    # ----- limitation -----
+
+    def test_layer_called_on_shared_table(self):
+        """A targeted layer called last on a (1, K, d) table: the mask does not
+        fit its stored input, unless the option is off."""
+        x, mask, y = _padded_batch()
+        for use_attention_mask in (True, False):
+            with self.subTest(use_attention_mask=use_attention_mask):
+                model = get_growra_model(
+                    _SharedTableModel(),
+                    target_modules=["fc1"],
+                    use_attention_mask=use_attention_mask,
+                )
+                model.init_computation()
+                nn.functional.cross_entropy(model(x, attention_mask=mask), y).backward()
+                if use_attention_mask:
+                    with self.assertRaises(ValueError):
+                        model.update_computation()
+                else:
+                    model.update_computation()
+                    self.assertEqual(
+                        model.growra_modules()[0].second_layer.tensor_m_prev.samples,
+                        1,
+                    )

@@ -17,6 +17,7 @@ Typical usage::
 
 from collections.abc import Callable
 from types import UnionType
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -228,6 +229,24 @@ class GrowRAModel(SequentialGrowingModel):
         Output feature size (inferred from the last layer when ``None``).
     device : torch.device | str | None
         Device for the container metadata.
+    use_attention_mask : bool
+        Whether the growth statistics exclude the padded positions, by default
+        True. Each forward records its ``attention_mask`` keyword argument, cast
+        to bool, as ``position_mask`` (``None`` when the forward has no such
+        keyword, e.g. for images); a non-zero entry marks a valid position.
+        ``update_computation`` and ``update_covariance_loss_gradient``, and hence
+        the true-Fisher methods, use the recorded mask when no ``position_mask``
+        is given. Layers with 2-D inputs ignore it.
+
+        Limitation: a layer stores the input of its last call. If a targeted
+        layer is called a second time per forward on a tensor whose leading
+        shape is not the batch's ``(N, R)`` (e.g. ``query_proj`` and
+        ``key_proj`` of DeBERTa-v3, also applied to the relative-position
+        table), the mask does not fit what the layer stored and the update
+        raises a ``ValueError``; with a 2-D tensor, the mask is ignored and the
+        statistics are those of that tensor. In that case, target only layers
+        called once per forward (e.g. the FFN layers), or set
+        ``use_attention_mask=False``.
     """
 
     def __init__(
@@ -241,6 +260,7 @@ class GrowRAModel(SequentialGrowingModel):
         in_features: int | None = None,
         out_features: int | None = None,
         device: torch.device | str | None = None,
+        use_attention_mask: bool = True,
     ) -> None:
         # Infer I/O dimensions before freezing so a ValueError doesn't leave
         # the caller's model silently frozen.
@@ -271,6 +291,9 @@ class GrowRAModel(SequentialGrowingModel):
         self._raw_scaling: float | Callable[[int], float] = scaling
         self.dropout = dropout
         self.use_dora = use_dora
+        self.use_attention_mask = use_attention_mask
+        # Plain attribute (not a buffer): it must not enter the state_dict.
+        self.position_mask: torch.Tensor | None = None
 
         # Register adapter modules as growable / growing layers
         growra_mods: list[GrowRALinear | GrowRAConv2d] = [
@@ -284,9 +307,79 @@ class GrowRAModel(SequentialGrowingModel):
     # nn.Module interface
     # ------------------------------------------------------------------
 
-    def forward(self, *args, **kwargs):
-        """Forward pass delegating to the wrapped model."""
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        """Forward pass delegating to the wrapped model.
+
+        Records ``position_mask``: the ``attention_mask`` keyword argument cast
+        to bool when ``use_attention_mask`` is true and the keyword is given,
+        ``None`` otherwise. Every forward overwrites it.
+
+        Parameters
+        ----------
+        *args : Any
+            Positional arguments of the wrapped model.
+        **kwargs : Any
+            Keyword arguments of the wrapped model.
+
+        Returns
+        -------
+        Any
+            Output of the wrapped model.
+        """
+        attention_mask = kwargs.get("attention_mask")
+        if self.use_attention_mask and attention_mask is not None:
+            self.position_mask = attention_mask.bool()
+        else:
+            self.position_mask = None
         return self.model(*args, **kwargs)
+
+    def update_computation(
+        self,
+        update_covariance_loss_gradient: bool = True,
+        position_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Update statistics computations for growth procedure.
+
+        Parameters
+        ----------
+        update_covariance_loss_gradient : bool
+            if False, skip the gradient-covariance statistic (see
+            GrowingModule.update_computation).
+        position_mask : torch.Tensor | None
+            mask of the valid positions (see
+            ``GrowingContainer.update_computation``). None, by default, uses the
+            mask recorded by the last forward (see ``use_attention_mask``).
+        """
+        if position_mask is None:
+            position_mask = self.position_mask
+        super().update_computation(
+            update_covariance_loss_gradient=update_covariance_loss_gradient,
+            position_mask=position_mask,
+        )
+
+    def update_covariance_loss_gradient(
+        self,
+        count_samples: bool = True,
+        position_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Update only the gradient-covariance statistics of the growing layers.
+
+        Parameters
+        ----------
+        count_samples : bool
+            count the batch into the sample counter of the statistic (see
+            GrowingModule.update_covariance_loss_gradient).
+        position_mask : torch.Tensor | None
+            mask of the valid positions (see
+            ``GrowingContainer.update_covariance_loss_gradient``). None, by
+            default, uses the mask recorded by the last forward (see
+            ``use_attention_mask``).
+        """
+        if position_mask is None:
+            position_mask = self.position_mask
+        super().update_covariance_loss_gradient(
+            count_samples=count_samples, position_mask=position_mask
+        )
 
     def extended_forward(  # type: ignore[override]
         self,
@@ -393,6 +486,7 @@ def get_growra_model(
     in_features: int | None = None,
     out_features: int | None = None,
     device: torch.device | str | None = None,
+    use_attention_mask: bool = True,
 ) -> GrowRAModel:
     """Wrap a pretrained model with growing GrowRA adapters.
 
@@ -429,6 +523,18 @@ def get_growra_model(
         Override for the model output dimension (inferred when ``None``).
     device : torch.device | str | None
         Device for the container metadata.
+    use_attention_mask : bool
+        Whether the growth statistics exclude the padded positions, by default
+        True. Each forward records its ``attention_mask`` keyword argument, cast
+        to bool, as the default ``position_mask`` of ``update_computation`` and
+        ``update_covariance_loss_gradient`` (hence of the true-Fisher methods);
+        a non-zero entry marks a valid position. Layers with 2-D inputs ignore
+        it. A targeted layer called a second time per forward on a tensor whose
+        leading shape is not the batch's ``(N, R)`` (e.g. ``query_proj`` and
+        ``key_proj`` of DeBERTa-v3, also applied to the relative-position
+        table) makes the update raise a ``ValueError``: target only layers
+        called once per forward (e.g. the FFN layers), or set
+        ``use_attention_mask=False``. See :class:`GrowRAModel`.
 
     Returns
     -------
@@ -451,6 +557,7 @@ def get_growra_model(
         in_features=in_features,
         out_features=out_features,
         device=device,
+        use_attention_mask=use_attention_mask,
     )
 
 
